@@ -12,6 +12,8 @@ from .types import StretchConfig, StretchTransform
 
 def fit_stretch(image: np.ndarray, config: StretchConfig | None = None) -> StretchTransform:
     """Estima la transformación afín 3x3 a partir de una imagen RGB (o su ROI)."""
+    if config is None:
+        config = StretchConfig()
     t0 = time.perf_counter()
 
     rgb = to_float32_rgb(image)
