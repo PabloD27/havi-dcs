@@ -29,7 +29,7 @@ dev = [
 ]
 
 [project.scripts]
-havi-dcs = "havi_dcs.cli:app"
+havi-dcs = "havi_dcs.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
