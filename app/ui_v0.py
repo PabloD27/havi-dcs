@@ -14,6 +14,7 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 import streamlit as st
+from PIL import Image
 
 from havi_dcs.core import (
     ROI,
@@ -41,6 +42,11 @@ from havi_dcs.presets import (
     load_preset,
 )
 from havi_dcs.viz import ContactSheetResult, build_contact_sheet
+
+try:
+    from streamlit_cropper import st_cropper
+except ImportError:
+    st_cropper = None
 
 UPLOAD_TYPES: list[str] = sorted(
     ["jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp"]
@@ -87,6 +93,44 @@ def _scale_roi_to_preview(roi: ROI, scale: float, preview_shape: tuple[int, int]
     sy1 = max(sy0 + 2, min(ph, round(y1 * scale)))
     sx1 = max(sx0 + 2, min(pw, round(x1 * scale)))
     return (sy0, sy1, sx0, sx1)
+
+
+def _box_to_rois(
+    box: dict[str, Any] | None,
+    preview_shape: tuple[int, int],
+    full_shape: tuple[int, int],
+) -> tuple[ROI | None, ROI | None]:
+    """Convierte el recuadro {left, top, width, height} de st_cropper a ROIs (preview, original)."""
+    if not isinstance(box, dict):
+        return None, None
+
+    ph, pw = preview_shape
+    fh, fw = full_shape
+
+    left = float(box.get("left", 0))
+    top = float(box.get("top", 0))
+    bw = float(box.get("width", 0))
+    bh = float(box.get("height", 0))
+
+    px0 = max(0, min(pw - 1, round(left)))
+    py0 = max(0, min(ph - 1, round(top)))
+    px1 = max(px0, min(pw, round(left + bw)))
+    py1 = max(py0, min(ph, round(top + bh)))
+
+    if (py1 - py0) < 4 or (px1 - px0) < 4:
+        return None, None
+
+    prev_roi: ROI = (py0, py1, px0, px1)
+    if (ph, pw) == (fh, fw):
+        return prev_roi, prev_roi
+
+    scale_y = fh / ph
+    scale_x = fw / pw
+    fy0 = max(0, min(fh - 4, round(py0 * scale_y)))
+    fx0 = max(0, min(fw - 4, round(px0 * scale_x)))
+    fy1 = max(fy0 + 4, min(fh, round(py1 * scale_y)))
+    fx1 = max(fx0 + 4, min(fw, round(px1 * scale_x)))
+    return prev_roi, (fy0, fy1, fx0, fx1)
 
 
 def _draw_roi_box(rgb_u8: np.ndarray, roi: ROI) -> np.ndarray:
@@ -303,6 +347,7 @@ def _init_session_state(img_key: str, height: int, width: int) -> None:
         "cs_std": 0.18,
         "active_preset_name": "ycbcr_cov",
         "roi_enabled": False,
+        "roi_box_full": None,
         "roi_y": (round(height * 0.1), round(height * 0.9)),
         "roi_x": (round(width * 0.1), round(width * 0.9)),
         "grid_highres_pkg": None,
@@ -362,14 +407,14 @@ def _parse_uploaded_json(raw_bytes: bytes) -> tuple[str, StretchTransform | None
 
 def main() -> None:
     st.set_page_config(
-        page_title="havi-dcs | Realce Reproducible (v0)",
+        page_title="havi-dcs | Realce Reproducible (v0.1)",
         layout="wide",
         initial_sidebar_state="expanded",
     )
 
-    st.title("havi-dcs — Realce por Decorrelacion (UI v0)")
+    st.title("havi-dcs — Realce por Decorrelacion (UI v0.1)")
     st.caption(
-        "Prototipo interactivo del Proyecto HAVI: grillas rapidas, ajuste sobre ROI, "
+        "Prototipo interactivo del Proyecto HAVI: grillas rapidas, seleccion visual de ROI, "
         "soporte RAW/TIFF 16-bit y trazabilidad automatica en JSON v1.0."
     )
 
@@ -424,7 +469,7 @@ def main() -> None:
     if uploaded is None:
         st.info(
             "Sube una imagen arriba para comenzar. Luego podras explorar los 6 presets en la "
-            "**Grilla rapida** o ajustar la **ROI lado a lado**."
+            "**Grilla rapida** o dibujar una **ROI lado a lado**."
         )
         return
 
@@ -455,16 +500,14 @@ def main() -> None:
     # TAB 1: GRILLA RAPIDA + CLIC PARA RENDER EN ALTA RESOLUCION
     # ------------------------------------------------------------------
     with tab_grid:
+        saved_roi: ROI | None = st.session_state.get("roi_box_full")
+        can_use_grid_roi = bool(st.session_state["roi_enabled"] and saved_roi is not None)
         use_roi_in_grid = st.checkbox(
-            "Aplicar la ROI configurada en la Pestana 2 tambien a la grilla",
+            "Aplicar la ROI dibujada en la Pestana 2 tambien a la grilla",
             value=False,
-            disabled=not st.session_state["roi_enabled"],
+            disabled=not can_use_grid_roi,
         )
-        grid_roi: ROI | None = None
-        if use_roi_in_grid and st.session_state["roi_enabled"]:
-            y0, y1 = st.session_state["roi_y"]
-            x0, x1 = st.session_state["roi_x"]
-            grid_roi = (y0, y1, x0, x1)
+        grid_roi: ROI | None = saved_roi if (use_roi_in_grid and can_use_grid_roi) else None
 
         cs_res = _cached_contact_sheet(
             file_sha256,
@@ -491,7 +534,6 @@ def main() -> None:
                 use_container_width=True,
             )
 
-        # Mostrar original + 6 presets en filas de 3 columnas con boton directo
         cols_per_row = 3
         all_cards: list[tuple[str, str, np.ndarray, StretchPreset | None]] = [
             (
@@ -571,7 +613,7 @@ def main() -> None:
             _render_traceability_panel(pkg, key_prefix="grid_hi")
 
     # ------------------------------------------------------------------
-    # TAB 2: INSPECCION LADO A LADO, ROI Y REPLICACION DESDE JSON
+    # TAB 2: INSPECCION LADO A LADO, ROI VISUAL Y REPLICACION DESDE JSON
     # ------------------------------------------------------------------
     with tab_inspect:
         source_mode = st.radio(
@@ -583,6 +625,11 @@ def main() -> None:
         fixed_transform: StretchTransform | None = None
         custom_config: StretchConfig | None = None
         active_tag: str = st.session_state["active_preset_name"]
+        roi_enabled = False
+        space: ColorSpace = st.session_state["cs_space"]
+        stats_mode: StatsMode = st.session_state["cs_mode"]
+        solver: Literal["qr_svd", "svd"] = st.session_state["cs_solver"]
+        target_std = float(st.session_state["cs_std"])
 
         if source_mode == "Presets y ajuste interactivo":
             st.markdown("**Presets rapidos**")
@@ -599,20 +646,20 @@ def main() -> None:
 
             c_sp, c_md, c_sv, c_std = st.columns([1, 1, 1, 1.5])
             with c_sp:
-                space: ColorSpace = st.selectbox(
+                space = st.selectbox(
                     "Espacio de color",
                     options=["rgb", "ycbcr", "lab"],
                     key="cs_space",
                     on_change=_on_colorspace_change,
                 )
             with c_md:
-                stats_mode: StatsMode = st.selectbox(
+                stats_mode = st.selectbox(
                     "Estadistica",
                     options=["covariance", "correlation"],
                     key="cs_mode",
                 )
             with c_sv:
-                solver: Literal["qr_svd", "svd"] = st.selectbox(
+                solver = st.selectbox(
                     "Solver",
                     options=["qr_svd", "svd"],
                     key="cs_solver",
@@ -632,47 +679,12 @@ def main() -> None:
                     key="cs_std",
                 )
 
-            # Controles de ROI
             roi_enabled = st.checkbox(
-                "Activar recorte ROI (calcula la matriz solo sobre la zona marcada y la aplica a toda la foto)",
+                "Activar recorte ROI (dibuja o ajusta el recuadro amarillo directo sobre la imagen original)",
                 key="roi_enabled",
             )
-            active_roi: ROI | None = None
-            if roi_enabled:
-                rc1, rc2 = st.columns(2)
-                with rc1:
-                    ry0, ry1 = st.slider(
-                        "ROI Vertical (y0, y1 en pixeles originales)",
-                        min_value=0,
-                        max_value=height,
-                        key="roi_y",
-                    )
-                with rc2:
-                    rx0, rx1 = st.slider(
-                        "ROI Horizontal (x0, x1 en pixeles originales)",
-                        min_value=0,
-                        max_value=width,
-                        key="roi_x",
-                    )
-                if ry1 - ry0 < 4 or rx1 - rx0 < 4:
-                    st.warning("La ROI debe tener al menos 4 pixeles de alto y ancho.")
-                else:
-                    active_roi = (ry0, ry1, rx0, rx1)
-                    st.caption(
-                        f"Coordenadas CLI reproducibles: `--roi {ry0} {ry1} {rx0} {rx1}`"
-                    )
-
-            custom_config = StretchConfig(
-                colorspace=space,
-                stats_mode=stats_mode,
-                solver=solver,
-                target_std=float(target_std),
-                roi=active_roi,
-                sample_fraction=1.0,
-                max_samples=100_000,
-            )
-            active_tag = f"{space}_{stats_mode}" + ("_roi" if active_roi is not None else "")
-
+            if not roi_enabled:
+                st.session_state["roi_box_full"] = None
         else:
             json_file = st.file_uploader(
                 "Sube un manifiesto JSON v1.0 o un preset guardado (.json)",
@@ -690,29 +702,83 @@ def main() -> None:
                 st.error(f"Archivo JSON invalido: {exc}")
                 return
 
-        # Vista previa lado a lado en tiempo real
+        # Vista previa lado a lado con selector visual de ROI en la columna izquierda
         preview_f32, scale = _make_preview_rgb(loaded.image, max_dim=preview_dim)
         orig_u8 = _to_uint8_rgb(preview_f32)
+        prev_roi: ROI | None = None
+        active_roi: ROI | None = None
+
+        col_l, col_r = st.columns(2)
+        with col_l:
+            if source_mode == "Presets y ajuste interactivo" and roi_enabled:
+                if st_cropper is not None:
+                    st.caption(
+                        "Original — arrastra el recuadro amarillo o sus bordes para definir la ROI"
+                    )
+                    box = st_cropper(
+                        Image.fromarray(orig_u8),
+                        realtime_update=True,
+                        box_color="#FFDC28",
+                        aspect_ratio=None,
+                        return_type="box",
+                        key=f"roi_cropper_{img_key}_{preview_dim}",
+                    )
+                    prev_roi, active_roi = _box_to_rois(
+                        box,
+                        preview_f32.shape[:2],
+                        (height, width),
+                    )
+                    if active_roi is None:
+                        st.warning("Ajusta el recuadro a al menos 4x4 pixeles.")
+                    else:
+                        st.session_state["roi_box_full"] = active_roi
+                else:
+                    st.info(
+                        "Instala `streamlit-cropper` para seleccionar la ROI con el mouse "
+                        "(usando sliders como respaldo)."
+                    )
+                    ry0, ry1 = st.slider("ROI Vertical (y0, y1)", 0, height, key="roi_y")
+                    rx0, rx1 = st.slider("ROI Horizontal (x0, x1)", 0, width, key="roi_x")
+                    if ry1 - ry0 < 4 or rx1 - rx0 < 4:
+                        st.warning("La ROI debe tener al menos 4 pixeles de alto y ancho.")
+                    else:
+                        active_roi = (ry0, ry1, rx0, rx1)
+                        st.session_state["roi_box_full"] = active_roi
+                        prev_roi = _scale_roi_to_preview(active_roi, scale, preview_f32.shape[:2])
+                    orig_display = (
+                        _draw_roi_box(orig_u8, prev_roi) if prev_roi is not None else orig_u8
+                    )
+                    st.image(orig_display, caption="Original (con ROI)", use_container_width=True)
+            else:
+                orig_display = orig_u8
+                if fixed_transform is None and custom_config is not None and custom_config.roi is not None:
+                    prev_roi = _scale_roi_to_preview(
+                        custom_config.roi,
+                        scale,
+                        preview_f32.shape[:2],
+                    )
+                    orig_display = _draw_roi_box(orig_u8, prev_roi)
+                st.image(orig_display, caption="Original", use_container_width=True)
+
+        if source_mode == "Presets y ajuste interactivo":
+            custom_config = StretchConfig(
+                colorspace=space,
+                stats_mode=stats_mode,
+                solver=solver,
+                target_std=float(target_std),
+                roi=active_roi,
+                sample_fraction=1.0,
+                max_samples=100_000,
+            )
+            active_tag = f"{space}_{stats_mode}" + ("_roi" if active_roi is not None else "")
 
         if fixed_transform is not None:
             t0 = time.perf_counter()
             prev_out = apply_stretch(preview_f32, fixed_transform)
             prev_ms = (time.perf_counter() - t0) * 1000.0
-            orig_display = orig_u8
             prev_tf = fixed_transform
         else:
             assert custom_config is not None
-            prev_roi: ROI | None = None
-            if custom_config.roi is not None:
-                prev_roi = _scale_roi_to_preview(
-                    custom_config.roi,
-                    scale,
-                    preview_f32.shape[:2],
-                )
-                orig_display = _draw_roi_box(orig_u8, prev_roi)
-            else:
-                orig_display = orig_u8
-
             prev_cfg = StretchConfig(
                 colorspace=custom_config.colorspace,
                 stats_mode=custom_config.stats_mode,
@@ -730,14 +796,18 @@ def main() -> None:
             prev_out = apply_stretch(preview_f32, prev_tf)
             prev_ms = (time.perf_counter() - t0) * 1000.0
 
-        col_l, col_r = st.columns(2)
-        with col_l:
-            st.image(orig_display, caption="Original (con ROI si esta activa)", use_container_width=True)
         with col_r:
             st.image(
                 _to_uint8_rgb(prev_out),
                 caption=f"Vista previa realzada ({prev_ms:.1f} ms | {prev_tf.config.colorspace})",
                 use_container_width=True,
+            )
+
+        if roi_enabled and active_roi is not None:
+            ry0, ry1, rx0, rx1 = active_roi
+            st.caption(
+                f"ROI activa (original): {rx1 - rx0} x {ry1 - ry0} px | "
+                f"Coordenadas CLI reproducibles: `--roi {ry0} {ry1} {rx0} {rx1}`"
             )
 
         if st.button(
