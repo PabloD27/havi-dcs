@@ -124,14 +124,23 @@ def test_process_large_tiff_ldcs_out_of_core_unicode_path(tmp_path: Path) -> Non
     assert out_tif.is_file()
     assert apply_ms >= 0.0
 
-    # Debe coincidir con la versión en memoria cuantizada a uint8
-    ref_u8 = np.clip(apply_local_stretch(img, tf, tile_size=128) * 255.0, 0.0, 255.0).round().astype(
-        np.uint8
+    # Igualdad bit a bit frente a ejecución en memoria con el mismo tile_size
+    ref_same_tile = (
+        np.clip(apply_local_stretch(img, tf, tile_size=40) * 255.0, 0.0, 255.0)
+        .round()
+        .astype(np.uint8)
+    )
+    # Invarianza frente a pasada única (tolerancia de 1 nivel por frontera .5 en BLAS/SIMD)
+    ref_single_pass = (
+        np.clip(apply_local_stretch(img, tf, tile_size=128) * 255.0, 0.0, 255.0)
+        .round()
+        .astype(np.uint8)
     )
     disk_u8 = tifffile.imread(out_tif)
     assert disk_u8.shape == img.shape
     assert disk_u8.dtype == np.uint8
-    assert np.array_equal(disk_u8, ref_u8)
+    assert np.array_equal(disk_u8, ref_same_tile)
+    assert int(np.max(np.abs(disk_u8.astype(np.int16) - ref_single_pass.astype(np.int16)))) <= 1
 
 
 def test_ldcs_invalid_config_raises_value_error() -> None:
