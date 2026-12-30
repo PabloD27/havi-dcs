@@ -261,3 +261,100 @@ def apply_stretch_torch(
             out_t = _cs_to_rgb_torch(stretched_t, space, mats)
             out[y0:y1] = out_t.cpu().numpy()
         return out
+
+def apply_local_stretch_torch_to_buffer(
+    image: np.ndarray,
+    affine_grid: np.ndarray,
+    colorspace: ColorSpace,
+    out_buffer: np.ndarray,
+    *,
+    tile_size: int = 1024,
+    torch_device: str = "cuda",
+) -> None:
+    """Aplica el campo afín (Gh, Gw, 12) por mosaicos 2D en PyTorch/CUDA sobre out_buffer."""
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError(f"Se esperaba una imagen (H, W, 3), se recibió {image.shape}.")
+    if tile_size <= 0:
+        raise ValueError(f"tile_size debe ser positivo, se recibió {tile_size}.")
+
+    import torch
+
+    device = torch.device(torch_device)
+    h, w = image.shape[:2]
+    gh, gw = affine_grid.shape[:2]
+
+    float_scale_255 = (
+        np.issubdtype(image.dtype, np.floating)
+        and image.size > 0
+        and float(np.max(image[:: max(1, h // 64), :: max(1, w // 64)])) > 1.0
+    )
+
+    mats = _build_color_matrices(device)
+    grid_t = torch.from_numpy(np.ascontiguousarray(affine_grid, dtype=np.float32)).to(device)
+    scale_y = float(gh) / float(h)
+    scale_x = float(gw) / float(w)
+
+    with torch.inference_mode():
+        for y0 in range(0, h, tile_size):
+            y1 = min(h, y0 + tile_size)
+            ys = torch.arange(y0, y1, dtype=torch.float32, device=device)
+            uy = ((ys + 0.5) * scale_y - 0.5).clamp(0.0, float(gh - 1))
+            iy0 = uy.floor().to(torch.long)
+            iy1 = (iy0 + 1).clamp_max(gh - 1)
+            wy = (uy - iy0.to(torch.float32)).view(-1, 1, 1)
+            row_interp = (1.0 - wy) * grid_t[iy0] + wy * grid_t[iy1]
+
+            for x0 in range(0, w, tile_size):
+                x1 = min(w, x0 + tile_size)
+                xs = torch.arange(x0, x1, dtype=torch.float32, device=device)
+                ux = ((xs + 0.5) * scale_x - 0.5).clamp(0.0, float(gw - 1))
+                ix0 = ux.floor().to(torch.long)
+                ix1 = (ix0 + 1).clamp_max(gw - 1)
+                wx = (ux - ix0.to(torch.float32)).view(1, -1, 1)
+
+                params = (1.0 - wx) * row_interp[:, ix0, :] + wx * row_interp[:, ix1, :]
+
+                rgb_t = _chunk_to_rgb_tensor(
+                    np.asarray(image[y0:y1, x0:x1]),
+                    device,
+                    float_scale_255=float_scale_255,
+                )
+                cs_t = _rgb_to_cs_torch(rgb_t, colorspace, mats)
+                c0 = cs_t[..., 0]
+                c1 = cs_t[..., 1]
+                c2 = cs_t[..., 2]
+
+                out0 = (
+                    params[..., 0] * c0
+                    + params[..., 1] * c1
+                    + params[..., 2] * c2
+                    + params[..., 9]
+                )
+                out1 = (
+                    params[..., 3] * c0
+                    + params[..., 4] * c1
+                    + params[..., 5] * c2
+                    + params[..., 10]
+                )
+                out2 = (
+                    params[..., 6] * c0
+                    + params[..., 7] * c1
+                    + params[..., 8] * c2
+                    + params[..., 11]
+                )
+                stretched_t = torch.stack((out0, out1, out2), dim=-1)
+                out_rgb_t = _cs_to_rgb_torch(stretched_t, colorspace, mats)
+
+                if out_buffer.dtype == np.float32:
+                    out_buffer[y0:y1, x0:x1] = out_rgb_t.cpu().numpy()
+                elif out_buffer.dtype == np.uint8:
+                    # Cuantiza directo en GPU para reducir 4x la transferencia D2H
+                    out_u8 = out_rgb_t.mul_(255.0).round_().clamp_(0.0, 255.0).to(torch.uint8)
+                    out_buffer[y0:y1, x0:x1] = out_u8.cpu().numpy()
+                elif out_buffer.dtype == np.uint16:
+                    out_np = out_rgb_t.cpu().numpy()
+                    out_buffer[y0:y1, x0:x1] = (
+                        np.clip(out_np * 65535.0, 0.0, 65535.0).round().astype(np.uint16)
+                    )
+                else:
+                    raise ValueError(f"dtype de salida no soportado: {out_buffer.dtype}.")
