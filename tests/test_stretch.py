@@ -59,3 +59,36 @@ def test_fit_on_roi_and_apply_to_full_image():
     assert tf.n_samples == 1000  # min(1600, max(800, 1000))
     assert out.shape == img.shape
     assert np.all(np.isfinite(out))
+
+
+@pytest.mark.parametrize("space,target_std", [("rgb", 0.2), ("ycbcr", 0.18), ("lab", 18.0)])
+def test_fit_stretch_preserves_scaling_for_uint8_uint16_and_roi(space, target_std):
+    img_f32 = _make_rock_art_synthetic(96, 96, seed=11)
+    img_u16 = np.round(img_f32 * 65535.0).astype(np.uint16)
+    img_u8 = np.round(img_f32 * 255.0).astype(np.uint8)
+    roi = (16, 80, 12, 84)
+
+    cfg_roi = StretchConfig(
+        colorspace=space,
+        target_std=target_std,
+        roi=roi,
+        sample_fraction=0.5,
+        seed=7,
+    )
+    cfg_crop = StretchConfig(
+        colorspace=space,
+        target_std=target_std,
+        roi=None,
+        sample_fraction=0.5,
+        seed=7,
+    )
+
+    tf_f32 = fit_stretch(img_f32, cfg_roi)
+    tf_crop = fit_stretch(img_f32[roi[0] : roi[1], roi[2] : roi[3]], cfg_crop)
+    tf_u16 = fit_stretch(img_u16, cfg_roi)
+    tf_u8 = fit_stretch(img_u8, cfg_roi)
+
+    assert np.allclose(tf_f32.matrix, tf_crop.matrix, atol=1e-6)
+    assert np.allclose(tf_f32.mean_in, tf_crop.mean_in, atol=1e-6)
+    assert np.allclose(tf_f32.matrix, tf_u16.matrix, rtol=1e-3, atol=1e-3)
+    assert np.allclose(tf_f32.mean_in, tf_u8.mean_in, atol=0.5 if space == "lab" else 0.01)

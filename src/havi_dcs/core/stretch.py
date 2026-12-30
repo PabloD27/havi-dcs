@@ -10,22 +10,48 @@ from .stats import extract_pixel_samples, prepare_centered_matrix
 from .types import StretchConfig, StretchTransform
 
 
+def _validate_rgb_image(image: np.ndarray) -> None:
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError(f"Se esperaba una imagen (H, W, 3), se recibió {image.shape}.")
+    if (
+        image.dtype != np.uint8
+        and image.dtype != np.uint16
+        and not np.issubdtype(image.dtype, np.floating)
+    ):
+        raise ValueError(f"Tipo de dato no soportado: {image.dtype}.")
+
+
+def _samples_to_float32_rgb(samples: np.ndarray, source_dtype: np.dtype) -> np.ndarray:
+    """Normaliza muestras (N, 3) a float32 [0, 1] respetando el tipo de dato original."""
+    if source_dtype == np.uint8:
+        rgb_f32 = np.asarray(samples, dtype=np.float32) * np.float32(1.0 / 255.0)
+    elif source_dtype == np.uint16:
+        rgb_f32 = np.asarray(samples, dtype=np.float32) * np.float32(1.0 / 65535.0)
+    elif np.issubdtype(source_dtype, np.floating):
+        rgb_f32 = np.asarray(samples, dtype=np.float32)
+        if rgb_f32.size > 0 and float(rgb_f32.max()) > 1.0:
+            rgb_f32 = rgb_f32 * np.float32(1.0 / 255.0)
+    else:
+        raise ValueError(f"Tipo de dato no soportado: {source_dtype}.")
+    return np.clip(rgb_f32, 0.0, 1.0)
+
+
 def fit_stretch(image: np.ndarray, config: StretchConfig | None = None) -> StretchTransform:
-    """Estima la transformación afín 3x3 a partir de una imagen RGB (o su ROI)."""
+    """Estima la transformación afín 3x3 recortando ROI y submuestreando antes de convertir color."""
     if config is None:
         config = StretchConfig()
+    _validate_rgb_image(image)
     t0 = time.perf_counter()
 
-    rgb = to_float32_rgb(image)
-    cs_image = rgb_to_colorspace(rgb, config.colorspace)
-
-    samples = extract_pixel_samples(
-        cs_image,
+    raw_samples = extract_pixel_samples(
+        image,
         roi=config.roi,
         sample_fraction=config.sample_fraction,
         max_samples=config.max_samples,
         seed=config.seed,
     )
+    samples_rgb = _samples_to_float32_rgb(raw_samples, image.dtype)
+    samples = rgb_to_colorspace(samples_rgb[None, :, :], config.colorspace)[0]
 
     A_tilde, mean_in, std_in = prepare_centered_matrix(samples, stats_mode=config.stats_mode)
 
@@ -61,6 +87,7 @@ def fit_stretch(image: np.ndarray, config: StretchConfig | None = None) -> Stret
         fit_time_ms=fit_time_ms,
     )
 
+
 def apply_stretch(image: np.ndarray, transform: StretchTransform) -> np.ndarray:
     """Aplica una transformación ya estimada a cualquier imagen RGB."""
     rgb = to_float32_rgb(image)
@@ -68,6 +95,7 @@ def apply_stretch(image: np.ndarray, transform: StretchTransform) -> np.ndarray:
 
     stretched = (cs_image - transform.mean_in) @ transform.matrix.T + transform.mean_out
     return colorspace_to_rgb(stretched, transform.config.colorspace)
+
 
 def decorrelation_stretch(
     image: np.ndarray,
