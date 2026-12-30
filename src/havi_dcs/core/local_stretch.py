@@ -312,6 +312,7 @@ def _apply_local_stretch_cpu_to_buffer(
 
     for y0 in range(0, h, tile_size):
         y1 = min(h, y0 + tile_size)
+        th = y1 - y0
         ys = np.arange(y0, y1, dtype=np.float32)
         uy = np.clip((ys + np.float32(0.5)) * scale_y - np.float32(0.5), 0.0, float(gh - 1))
         iy0 = np.floor(uy).astype(np.int64)
@@ -327,10 +328,6 @@ def _apply_local_stretch_cpu_to_buffer(
             ix1 = np.minimum(ix0 + 1, gw - 1)
             wx = (ux - ix0).astype(np.float32)[None, :, None]
 
-            params = (
-                (np.float32(1.0) - wx) * row_interp[:, ix0, :] + wx * row_interp[:, ix1, :]
-            )
-
             raw_block = np.asarray(image[y0:y1, x0:x1])
             if np.issubdtype(raw_block.dtype, np.floating):
                 rgb_block = np.asarray(raw_block, dtype=np.float32)
@@ -341,29 +338,35 @@ def _apply_local_stretch_cpu_to_buffer(
                 rgb_block = to_float32_rgb(raw_block)
 
             cs_block = rgb_to_colorspace(rgb_block, colorspace)
-            c0 = cs_block[..., 0]
-            c1 = cs_block[..., 1]
-            c2 = cs_block[..., 2]
-
             stretched = np.empty_like(cs_block)
-            stretched[..., 0] = (
-                params[..., 0] * c0
-                + params[..., 1] * c1
-                + params[..., 2] * c2
-                + params[..., 9]
-            )
-            stretched[..., 1] = (
-                params[..., 3] * c0
-                + params[..., 4] * c1
-                + params[..., 5] * c2
-                + params[..., 10]
-            )
-            stretched[..., 2] = (
-                params[..., 6] * c0
-                + params[..., 7] * c1
-                + params[..., 8] * c2
-                + params[..., 11]
-            )
+
+            # Aplica los mapas afines por tramos contiguos de ix0 (evita tensores de 12 canales)
+            changes = np.flatnonzero(ix0[1:] != ix0[:-1]) + 1
+            split_pts = np.concatenate(([0], changes, [ix0.size]))
+
+            for seg in range(split_pts.size - 1):
+                xa = int(split_pts[seg])
+                xb = int(split_pts[seg + 1])
+                j0 = int(ix0[xa])
+                j1 = int(ix1[xa])
+
+                cs_sub = cs_block[:, xa:xb, :]
+                m0 = row_interp[:, j0, :9].reshape(th, 3, 3)
+                b0 = row_interp[:, j0, 9:]
+                y_out = cs_sub @ np.swapaxes(m0, 1, 2)
+                y_out += b0[:, None, :]
+
+                if j1 != j0:
+                    m1 = row_interp[:, j1, :9].reshape(th, 3, 3)
+                    b1 = row_interp[:, j1, 9:]
+                    y_alt = cs_sub @ np.swapaxes(m1, 1, 2)
+                    y_alt += b1[:, None, :]
+                    y_alt -= y_out
+                    y_alt *= wx[:, xa:xb, :]
+                    y_out += y_alt
+
+                stretched[:, xa:xb, :] = y_out
+
             out_rgb = colorspace_to_rgb(stretched, colorspace)
             _write_block_to_buffer(out_rgb, out_buffer, y0, y1, x0, x1)
 

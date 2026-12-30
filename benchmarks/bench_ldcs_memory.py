@@ -81,7 +81,7 @@ def run_profile(*, include_100mp_orthomosaic: bool = True) -> None:
         window_scale=1.5,
         target_std=0.18,
     )
-    cfg_global = StretchConfig(colorspace="ycbcr", target_std=0.18)
+    cfg_global = StretchConfig(colorspace="ycbcr", target_std=0.18, max_samples=100_000)
 
     for label, h, w in [("12 MP", 3000, 4000), ("24 MP", 4000, 6000), ("45 MP", 5472, 8208)]:
         img = make_shadow_rock_u8(h, w)
