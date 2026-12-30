@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from havi_dcs.core import ROI
+from havi_dcs.core import ROI, DeviceMode, resolve_device
 from havi_dcs.io import (
     RAW_EXTENSIONS,
     TIFF_EXTENSIONS,
@@ -106,11 +106,15 @@ def run_batch(
     include_sha256: bool = True,
     resume: bool = False,
     recursive: bool = False,
+    device: DeviceMode = "cpu",
 ) -> BatchSummary:
     """Procesa por lotes una imagen o carpeta con tolerancia a fallos y soporte --resume."""
     if out_format == "jpg" and bit_depth != 8:
-        raise ValueError("El formato 'jpg' solo soporta --bit-depth 8. Usa 'tif' o 'png' para 16 bits.")
+        raise ValueError(
+            "El formato 'jpg' solo soporta --bit-depth 8. Usa 'tif' o 'png' para 16 bits."
+        )
 
+    effective_device = resolve_device(device)
     images = discover_images(input_path, recursive=recursive)
     output_dir.mkdir(parents=True, exist_ok=True)
     summary = BatchSummary(total_files=len(images))
@@ -159,7 +163,12 @@ def run_batch(
 
             for preset, img_out, json_out in pending_presets:
                 t0 = time.perf_counter()
-                enhanced, tf = apply_preset(loaded.image, preset, roi=roi)
+                enhanced, tf = apply_preset(
+                    loaded.image,
+                    preset,
+                    roi=roi,
+                    device=effective_device,
+                )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 apply_ms = (
                     elapsed_ms
@@ -291,6 +300,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Busca imagenes dentro de subcarpetas manteniendo la estructura.",
     )
+    batch_p.add_argument(
+        "--device",
+        choices=["cpu", "auto", "cuda"],
+        default="cpu",
+        help="Motor para apply_stretch: cpu (defecto), auto (usa CUDA si existe) o cuda.",
+    )
     return parser
 
 
@@ -331,6 +346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_sha256=not args.no_sha256,
         resume=args.resume,
         recursive=args.recursive,
+        device=args.device,
     )
     return 1 if summary.failed_files else 0
 

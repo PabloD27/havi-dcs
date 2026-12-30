@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import io
 import json
 import tempfile
@@ -19,11 +18,13 @@ from PIL import Image
 from havi_dcs.core import (
     ROI,
     ColorSpace,
+    DeviceMode,
     StatsMode,
     StretchConfig,
     StretchTransform,
     apply_stretch,
     fit_stretch,
+    get_hardware_info,
     to_float32_rgb,
 )
 from havi_dcs.io import (
@@ -52,18 +53,6 @@ UPLOAD_TYPES: list[str] = sorted(
     ["jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp"]
     + [ext.lstrip(".") for ext in RAW_EXTENSIONS]
 )
-
-
-def _detect_hardware_status() -> tuple[str, bool]:
-    """Detecta si PyTorch con soporte CUDA esta disponible en el entorno."""
-    if importlib.util.find_spec("torch") is None:
-        return "CPU (NumPy) - PyTorch/CUDA no instalado", False
-    import torch
-
-    if torch.cuda.is_available():
-        gpu_name = torch.cuda.get_device_name(0)
-        return f"GPU detectada ({gpu_name}) | Motor activo: CPU (NumPy)", True
-    return "CPU (NumPy) - PyTorch disponible sin GPU CUDA", False
 
 
 def _to_uint8_rgb(image: np.ndarray) -> np.ndarray:
@@ -418,11 +407,26 @@ def main() -> None:
         "soporte RAW/TIFF 16-bit y trazabilidad automatica en JSON v1.0."
     )
 
-    hw_label, _has_gpu = _detect_hardware_status()
-
     with st.sidebar:
         st.header("Configuracion general")
-        st.info(f"**Motor:** {hw_label}")
+        hw = get_hardware_info()
+        if hw.cuda_available:
+            st.success(f"**GPU detectada:** {hw.gpu_name}")
+            selected_device: DeviceMode = st.radio(
+                "Motor de render en alta resolucion",
+                options=["auto", "cuda", "cpu"],
+                index=0,
+                horizontal=True,
+                help="La vista previa corre en CPU; la GPU acelera el render completo.",
+            )
+        else:
+            selected_device = "cpu"
+            detail = (
+                "PyTorch instalado sin GPU CUDA"
+                if hw.torch_installed
+                else "PyTorch/CUDA no instalado"
+            )
+            st.info(f"**Motor:** CPU (NumPy) — {detail}")
 
         st.subheader("Exportacion")
         out_format: Literal["png", "tif", "jpg"] = st.selectbox(
@@ -581,6 +585,7 @@ def main() -> None:
                                 loaded.image,
                                 preset_obj,
                                 roi=grid_roi,
+                                device=selected_device,
                             )
                             total_ms = (time.perf_counter() - t0) * 1000.0
                             apply_ms = max(0.0, total_ms - tf_hi.fit_time_ms)
@@ -680,7 +685,7 @@ def main() -> None:
                 )
 
             roi_enabled = st.checkbox(
-                "Activar recorte ROI (dibuja o ajusta el recuadro amarillo directo sobre la imagen original)",
+                "Activar recorte ROI (dibuja el recuadro amarillo directo sobre la imagen original)",
                 key="roi_enabled",
             )
             if not roi_enabled:
@@ -751,7 +756,12 @@ def main() -> None:
                     st.image(orig_display, caption="Original (con ROI)", use_container_width=True)
             else:
                 orig_display = orig_u8
-                if fixed_transform is None and custom_config is not None and custom_config.roi is not None:
+                has_cfg_roi = (
+                    fixed_transform is None
+                    and custom_config is not None
+                    and custom_config.roi is not None
+                )
+                if has_cfg_roi and custom_config is not None and custom_config.roi is not None:
                     prev_roi = _scale_roi_to_preview(
                         custom_config.roi,
                         scale,
@@ -819,13 +829,13 @@ def main() -> None:
                 if fixed_transform is not None:
                     tf_full = fixed_transform
                     t0 = time.perf_counter()
-                    out_full = apply_stretch(loaded.image, tf_full)
+                    out_full = apply_stretch(loaded.image, tf_full, device=selected_device)
                     apply_ms = (time.perf_counter() - t0) * 1000.0
                 else:
                     assert custom_config is not None
                     tf_full = fit_stretch(loaded.image, custom_config)
                     t0 = time.perf_counter()
-                    out_full = apply_stretch(loaded.image, tf_full)
+                    out_full = apply_stretch(loaded.image, tf_full, device=selected_device)
                     apply_ms = (time.perf_counter() - t0) * 1000.0
 
                 st.session_state["inspect_highres_pkg"] = _build_export_package(

@@ -4,10 +4,11 @@ import time
 
 import numpy as np
 
+from .backend_torch import apply_stretch_torch, resolve_device
 from .colorspaces import colorspace_to_rgb, rgb_to_colorspace, to_float32_rgb
 from .solvers import solve_qr_svd, solve_svd
 from .stats import extract_pixel_samples, prepare_centered_matrix
-from .types import StretchConfig, StretchTransform
+from .types import DeviceMode, StretchConfig, StretchTransform
 
 
 def _validate_rgb_image(image: np.ndarray) -> None:
@@ -88,8 +89,18 @@ def fit_stretch(image: np.ndarray, config: StretchConfig | None = None) -> Stret
     )
 
 
-def apply_stretch(image: np.ndarray, transform: StretchTransform) -> np.ndarray:
-    """Aplica una transformación ya estimada a cualquier imagen RGB."""
+def apply_stretch(
+    image: np.ndarray,
+    transform: StretchTransform,
+    *,
+    device: DeviceMode = "cpu",
+    chunk_rows: int | None = None,
+) -> np.ndarray:
+    """Aplica una transformación ya estimada a cualquier imagen RGB (CPU o CUDA opcional)."""
+    effective_device = resolve_device(device)
+    if effective_device == "cuda":
+        return apply_stretch_torch(image, transform, chunk_rows=chunk_rows, torch_device="cuda")
+
     rgb = to_float32_rgb(image)
     cs_image = rgb_to_colorspace(rgb, transform.config.colorspace)
 
@@ -100,8 +111,11 @@ def apply_stretch(image: np.ndarray, transform: StretchTransform) -> np.ndarray:
 def decorrelation_stretch(
     image: np.ndarray,
     config: StretchConfig | None = None,
+    *,
+    device: DeviceMode = "cpu",
+    chunk_rows: int | None = None,
 ) -> tuple[np.ndarray, StretchTransform]:
-    """Atajo conveniente que ejecuta fit_stretch y luego apply_stretch."""
+    """Atajo conveniente que ejecuta fit_stretch (CPU) y luego apply_stretch (CPU o CUDA)."""
     transform = fit_stretch(image, config)
-    enhanced = apply_stretch(image, transform)
+    enhanced = apply_stretch(image, transform, device=device, chunk_rows=chunk_rows)
     return enhanced, transform

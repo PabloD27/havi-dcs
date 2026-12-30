@@ -9,6 +9,7 @@ import numpy as np
 
 from havi_dcs.core import (
     ROI,
+    DeviceMode,
     StretchConfig,
     StretchTransform,
     apply_stretch,
@@ -129,6 +130,8 @@ def apply_preset(
     image: np.ndarray,
     preset: StretchPreset | str,
     roi: ROI | None = None,
+    *,
+    device: DeviceMode = "cpu",
 ) -> tuple[np.ndarray, StretchTransform]:
     """
     Aplica un preset a una imagen RGB.
@@ -139,11 +142,11 @@ def apply_preset(
     resolved = get_preset(preset) if isinstance(preset, str) else preset
 
     if resolved.transform is not None:
-        return apply_stretch(image, resolved.transform), resolved.transform
+        return apply_stretch(image, resolved.transform, device=device), resolved.transform
 
     cfg = replace(resolved.config, roi=roi) if roi is not None else resolved.config
     tf = fit_stretch(image, cfg)
-    return apply_stretch(image, tf), tf
+    return apply_stretch(image, tf, device=device), tf
 
 
 def _preset_to_dict(preset: StretchPreset) -> dict[str, Any]:
@@ -180,7 +183,9 @@ def _extract_array(data: dict[str, Any], key: str, shape: tuple[int, ...]) -> np
         raise ValueError(f"Falta el campo obligatorio 'transform.{key}' en el preset.")
     arr = np.asarray(data[key], dtype=np.float32)
     if arr.shape != shape:
-        raise ValueError(f"Forma invalida en 'transform.{key}': esperada {shape}, recibida {arr.shape}.")
+        raise ValueError(
+            f"Forma invalida en 'transform.{key}': esperada {shape}, recibida {arr.shape}."
+        )
     return arr
 
 
@@ -200,7 +205,9 @@ def load_preset(path: Path | str) -> StretchPreset:
     """Carga y valida un StretchPreset desde un archivo JSON."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise TypeError(f"El archivo de preset debe ser un objeto JSON, se recibio {type(data).__name__}.")
+        raise TypeError(
+            f"El archivo de preset debe ser un objeto JSON, se recibio {type(data).__name__}."
+        )
 
     if data.get("preset_schema_version") != PRESET_SCHEMA_VERSION:
         raise ValueError(

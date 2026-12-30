@@ -7,6 +7,7 @@ import numpy as np
 
 ColorSpace = Literal["rgb", "lab", "ycbcr"]
 StatsMode = Literal["covariance", "correlation"]
+DeviceMode = Literal["cpu", "cuda", "auto"]
 SolverMode = Literal["svd", "qr_svd"]
 ROI = tuple[int, int, int, int]  # (y_min, y_max, x_min, x_max)
 
