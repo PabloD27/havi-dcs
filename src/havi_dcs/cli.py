@@ -5,7 +5,7 @@ import json
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -16,9 +16,11 @@ from havi_dcs.core import (
     ColorSpace,
     DeviceMode,
     LocalStretchConfig,
+    StretchTransform,
     apply_local_stretch,
     build_local_manifest,
     fit_local_stretch,
+    fit_stretch,
     process_large_tiff_ldcs,
     resolve_device,
 )
@@ -27,10 +29,12 @@ from havi_dcs.io import (
     TIFF_EXTENSIONS,
     RawDecodeConfig,
     build_manifest,
+    manifest_to_transform,
     read_image,
     save_image,
     save_manifest,
 )
+from havi_dcs.lut import DEFAULT_LUT_SIZE, generate_lut_3d, write_cube_lut
 from havi_dcs.presets import (
     StretchPreset,
     apply_preset,
@@ -354,6 +358,76 @@ def run_local_batch(
     return summary
 
 
+def run_export_lut(
+    source_path: Path,
+    output_path: Path | None = None,
+    *,
+    preset_spec: str = "ycbcr_cov",
+    size: int = DEFAULT_LUT_SIZE,
+    title: str | None = None,
+    roi: ROI | None = None,
+    raw_config: RawDecodeConfig | None = None,
+) -> Path:
+    """Exporta una transformacion fija a LUT 3D (.cube) desde JSON o imagen de referencia."""
+    if not source_path.is_file():
+        raise FileNotFoundError(f"No se encontro el archivo fuente: {source_path}")
+
+    transform: StretchTransform
+    default_tag: str
+
+    if source_path.suffix.lower() == ".json":
+        payload = json.loads(source_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise TypeError("El archivo JSON debe contener un objeto.")
+
+        if "schema_version" in payload:
+            transform = manifest_to_transform(payload)
+            default_tag = source_path.stem
+        elif "preset_schema_version" in payload:
+            preset = load_preset(source_path)
+            if preset.transform is None:
+                raise ValueError(
+                    f"El preset '{preset.name}' es adaptativo y no tiene matriz fija. "
+                    "Pasa una imagen de referencia con '-p <preset.json>' para calibrarlo."
+                )
+            transform = preset.transform
+            default_tag = preset.name
+        else:
+            raise ValueError(
+                "El JSON no corresponde a un manifiesto v1.0 ni a un preset calibrado de havi-dcs."
+            )
+    else:
+        preset = resolve_presets([preset_spec])[0]
+        if preset.transform is not None:
+            transform = preset.transform
+        else:
+            loaded = read_image(source_path, raw_config=raw_config)
+            cfg = replace(preset.config, roi=roi) if roi is not None else preset.config
+            transform = fit_stretch(loaded.image, cfg)
+        default_tag = f"{source_path.stem}_{preset.name}"
+
+    out_p = (
+        output_path
+        if output_path is not None
+        else Path("outputs/luts") / f"{default_tag}_lut{size}.cube"
+    )
+    resolved_title = title if title is not None else f"havi-dcs {default_tag}"
+
+    lut = generate_lut_3d(
+        transform,
+        size=size,
+        title=resolved_title,
+        source_name=source_path.name,
+    )
+    written = write_cube_lut(lut, out_p)
+    _emit(
+        f"LUT 3D (.cube) exportada: {written} "
+        f"(size={size}^3={size**3:,} nodos | {transform.config.colorspace}/"
+        f"{transform.config.stats_mode})"
+    )
+    return written
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construye el parser de argumentos de la CLI havi-dcs."""
     parser = argparse.ArgumentParser(
@@ -559,6 +633,54 @@ def build_parser() -> argparse.ArgumentParser:
         default="cpu",
         help="Motor para apply_local_stretch: cpu (defecto), auto o cuda.",
     )
+
+    lut_p = subparsers.add_parser(
+        "export-lut",
+        help="Exporta una transformacion fija a LUT 3D (.cube) para el visor WebGL2 offline.",
+    )
+    lut_p.add_argument(
+        "source",
+        type=Path,
+        help="Manifiesto JSON v1.0, preset calibrado (.json) o imagen de referencia.",
+    )
+    lut_p.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="Ruta del archivo .cube de salida (defecto: outputs/luts/<nombre>_lut<N>.cube).",
+    )
+    lut_p.add_argument(
+        "-p",
+        "--preset",
+        default="ycbcr_cov",
+        help="Preset a calibrar cuando 'source' es una imagen (defecto: ycbcr_cov).",
+    )
+    lut_p.add_argument(
+        "--size",
+        type=int,
+        default=DEFAULT_LUT_SIZE,
+        help="Dimension N de la malla NxNxN (tipico: 17, 33 o 65; defecto: 33).",
+    )
+    lut_p.add_argument(
+        "--title",
+        type=str,
+        default=None,
+        help="Titulo embebido en la cabecera TITLE del archivo .cube.",
+    )
+    lut_p.add_argument(
+        "--roi",
+        type=int,
+        nargs=4,
+        metavar=("Y0", "Y1", "X0", "X1"),
+        default=None,
+        help="ROI opcional (y0 y1 x0 x1) si se calibra sobre una imagen de referencia.",
+    )
+    lut_p.add_argument(
+        "--raw-linear",
+        action="store_true",
+        help="Revela archivos RAW con gamma lineal (1.0, 1.0) en 16 bits.",
+    )
     return parser
 
 
@@ -581,6 +703,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.raw_linear
         else RawDecodeConfig(output_bps=16)
     )
+
+    if args.command == "export-lut":
+        lut_roi: ROI | None = tuple(args.roi) if args.roi is not None else None
+        run_export_lut(
+            args.source,
+            args.output,
+            preset_spec=args.preset,
+            size=int(args.size),
+            title=args.title,
+            roi=lut_roi,
+            raw_config=raw_cfg,
+        )
+        return 0
+
     bit_depth: Literal[8, 16] = 16 if args.bit_depth == 16 else 8
 
     if args.command == "local":

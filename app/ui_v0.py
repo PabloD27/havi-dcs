@@ -41,6 +41,7 @@ from havi_dcs.io import (
     read_image,
     save_image,
 )
+from havi_dcs.lut import format_cube_lut, generate_lut_3d
 from havi_dcs.presets import (
     StretchPreset,
     apply_preset,
@@ -418,13 +419,33 @@ def _render_traceability_panel(pkg: dict[str, Any], key_prefix: str) -> None:
         )
 
         preset_name = f"calibrado_{pkg['tag']}"
-        st.download_button(
-            "Guardar esta matriz como preset reutilizable (.json)",
-            data=_preset_json_bytes(preset_name, f"Calibrado ({pkg['tag']})", tf),
-            file_name=f"{preset_name}.json",
-            mime="application/json",
-            key=f"{key_prefix}_dl_preset",
+        cube_lut = generate_lut_3d(
+            tf,
+            size=33,
+            title=f"havi-dcs {pkg['tag']}",
+            source_name=str(manifest["input"].get("filename") or ""),
         )
+        cube_bytes = format_cube_lut(cube_lut).encode("utf-8")
+
+        b1, b2 = st.columns(2)
+        with b1:
+            st.download_button(
+                "Guardar esta matriz como preset reutilizable (.json)",
+                data=_preset_json_bytes(preset_name, f"Calibrado ({pkg['tag']})", tf),
+                file_name=f"{preset_name}.json",
+                mime="application/json",
+                key=f"{key_prefix}_dl_preset",
+                use_container_width=True,
+            )
+        with b2:
+            st.download_button(
+                "Exportar LUT 3D para terreno (.cube, 33x33x33)",
+                data=cube_bytes,
+                file_name=f"{preset_name}_lut33.cube",
+                mime="text/plain",
+                key=f"{key_prefix}_dl_cube",
+                use_container_width=True,
+            )
         st.json(manifest, expanded=False)
 
 
