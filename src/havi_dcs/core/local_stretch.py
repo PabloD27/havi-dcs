@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import tifffile
@@ -14,6 +16,7 @@ from .colorspaces import colorspace_to_rgb, rgb_to_colorspace, to_float32_rgb
 from .stretch import _samples_to_float32_rgb, _validate_rgb_image
 from .types import ColorSpace, DeviceMode, StatsMode
 
+LOCAL_MANIFEST_SCHEMA_VERSION = "1.0-local"
 
 @dataclass(frozen=True)
 class LocalStretchConfig:
@@ -532,3 +535,159 @@ def process_large_tiff_ldcs(
         _close_memmap(dst_mm)
         if src_is_mm:
             _close_memmap(src_arr)
+
+
+def _compute_file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while block := fh.read(chunk_size):
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def build_local_manifest(
+    *,
+    transform: LocalStretchTransform,
+    image_dtype: np.dtype | str,
+    input_path: Path | str | None = None,
+    apply_time_ms: float = 0.0,
+    raw_decode: Any | None = None,
+    output_path: Path | str | None = None,
+    output_dtype: str = "uint8",
+    device: str = "cpu",
+    tile_size: int = 1024,
+    out_of_core: bool = False,
+    include_sha256: bool = True,
+) -> dict[str, Any]:
+    """Construye un manifiesto JSON reproducible (v1.0-local) para una corrida de L-DCS."""
+    from havi_dcs import __version__
+
+    in_path = Path(input_path) if input_path is not None else None
+    out_name = Path(output_path).name if output_path is not None else None
+    sha256 = (
+        _compute_file_sha256(in_path)
+        if (include_sha256 and in_path is not None and in_path.is_file())
+        else None
+    )
+
+    cfg_dict = asdict(transform.config)
+    cfg_dict["grid_size"] = list(transform.config.grid_size)
+
+    raw_meta: Any = None
+    if raw_decode is not None:
+        raw_meta = asdict(raw_decode) if is_dataclass(raw_decode) else raw_decode
+
+    return {
+        "schema_version": LOCAL_MANIFEST_SCHEMA_VERSION,
+        "tool": "havi-dcs",
+        "tool_version": __version__,
+        "mode": "local_dcs",
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "input": {
+            "filename": in_path.name if in_path is not None else None,
+            "shape_hw": [int(transform.image_shape[0]), int(transform.image_shape[1])],
+            "dtype": str(image_dtype),
+            "sha256": sha256,
+            "raw_decode": raw_meta,
+        },
+        "output": {
+            "filename": out_name,
+            "dtype": output_dtype,
+        },
+        "config": cfg_dict,
+        "execution": {
+            "device": device,
+            "tile_size": int(tile_size),
+            "out_of_core": bool(out_of_core),
+            "fit_time_ms": round(float(transform.fit_time_ms), 3),
+            "apply_time_ms": round(float(apply_time_ms), 3),
+        },
+        "transform": {
+            "grid_size": list(transform.config.grid_size),
+            "global_mean": transform.global_mean.tolist(),
+            "matrices": transform.matrices.tolist(),
+            "offsets": transform.offsets.tolist(),
+            "means_in": transform.means_in.tolist(),
+            "means_out": transform.means_out.tolist(),
+        },
+    }
+
+
+def local_manifest_to_transform(manifest: dict[str, Any]) -> LocalStretchTransform:
+    """Reconstruye un LocalStretchTransform validado desde un manifiesto JSON v1.0-local."""
+    if not isinstance(manifest, dict):
+        raise TypeError("El manifiesto local debe ser un diccionario JSON.")
+    if manifest.get("schema_version") != LOCAL_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"schema_version no soportada para L-DCS: {manifest.get('schema_version')!r}."
+        )
+
+    cfg_data = manifest.get("config")
+    tf_data = manifest.get("transform")
+    in_data = manifest.get("input")
+    exec_data = manifest.get("execution") or {}
+    if not isinstance(cfg_data, dict) or not isinstance(tf_data, dict) or not isinstance(
+        in_data, dict
+    ):
+        raise TypeError(
+            "El manifiesto local debe contener bloques 'input', 'config' y 'transform'."
+        )
+
+    raw_grid = cfg_data.get("grid_size")
+    if not isinstance(raw_grid, (list, tuple)) or len(raw_grid) != 2:
+        raise ValueError(f"grid_size invalido en manifiesto local: {raw_grid!r}.")
+    gh, gw = int(raw_grid[0]), int(raw_grid[1])
+
+    shape_hw = in_data.get("shape_hw")
+    if not isinstance(shape_hw, (list, tuple)) or len(shape_hw) != 2:
+        raise ValueError(f"input.shape_hw invalido en manifiesto local: {shape_hw!r}.")
+
+    try:
+        config = LocalStretchConfig(
+            colorspace=cfg_data["colorspace"],
+            stats_mode=cfg_data["stats_mode"],
+            grid_size=(gh, gw),
+            window_scale=float(cfg_data["window_scale"]),
+            target_std=float(cfg_data["target_std"]),
+            target_mean=(
+                float(cfg_data["target_mean"]) if cfg_data.get("target_mean") is not None else None
+            ),
+            global_blend=float(cfg_data["global_blend"]),
+            equalize_mean=float(cfg_data["equalize_mean"]),
+            max_gain=(
+                float(cfg_data["max_gain"]) if cfg_data.get("max_gain") is not None else None
+            ),
+            max_samples_per_tile=int(cfg_data["max_samples_per_tile"]),
+            seed=int(cfg_data["seed"]),
+            rank_tol=float(cfg_data["rank_tol"]),
+        )
+        matrices = np.asarray(tf_data["matrices"], dtype=np.float32)
+        offsets = np.asarray(tf_data["offsets"], dtype=np.float32)
+        means_in = np.asarray(tf_data["means_in"], dtype=np.float32)
+        means_out = np.asarray(tf_data["means_out"], dtype=np.float32)
+        global_mean = np.asarray(tf_data["global_mean"], dtype=np.float32)
+    except KeyError as exc:
+        raise ValueError(f"Falta un campo obligatorio en el manifiesto local: {exc}") from exc
+
+    _validate_local_config(config)
+    if matrices.shape != (gh, gw, 3, 3):
+        raise ValueError(f"Forma invalida en matrices: esperada {(gh, gw, 3, 3)}, {matrices.shape}.")
+    if offsets.shape != (gh, gw, 3) or means_in.shape != (gh, gw, 3) or means_out.shape != (
+        gh,
+        gw,
+        3,
+    ):
+        raise ValueError("Forma invalida en offsets, means_in o means_out del manifiesto local.")
+    if global_mean.shape != (3,):
+        raise ValueError(f"Forma invalida en global_mean: esperada (3,), {global_mean.shape}.")
+
+    return LocalStretchTransform(
+        config=config,
+        matrices=matrices,
+        offsets=offsets,
+        means_in=means_in,
+        means_out=means_out,
+        global_mean=global_mean,
+        image_shape=(int(shape_hw[0]), int(shape_hw[1])),
+        fit_time_ms=float(exec_data.get("fit_time_ms", 0.0)),
+    )

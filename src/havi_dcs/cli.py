@@ -9,7 +9,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from havi_dcs.core import ROI, DeviceMode, resolve_device
+import tifffile
+
+from havi_dcs.core import (
+    ROI,
+    ColorSpace,
+    DeviceMode,
+    LocalStretchConfig,
+    apply_local_stretch,
+    build_local_manifest,
+    fit_local_stretch,
+    process_large_tiff_ldcs,
+    resolve_device,
+)
 from havi_dcs.io import (
     RAW_EXTENSIONS,
     TIFF_EXTENSIONS,
@@ -31,6 +43,12 @@ from havi_dcs.viz import build_contact_sheet
 SUPPORTED_INPUT_EXTENSIONS: frozenset[str] = (
     RAW_EXTENSIONS | TIFF_EXTENSIONS | {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 )
+
+DEFAULT_LOCAL_TARGET_STD: dict[ColorSpace, float] = {
+    "rgb": 0.20,
+    "ycbcr": 0.18,
+    "lab": 18.0,
+}
 
 
 @dataclass
@@ -214,6 +232,128 @@ def run_batch(
     return summary
 
 
+def run_local_batch(
+    input_path: Path,
+    output_dir: Path,
+    *,
+    config: LocalStretchConfig,
+    out_format: Literal["png", "tif", "jpg"] = "png",
+    bit_depth: Literal[8, 16] = 8,
+    raw_config: RawDecodeConfig | None = None,
+    tile_size: int = 1024,
+    out_of_core: bool = False,
+    include_sha256: bool = True,
+    resume: bool = False,
+    recursive: bool = False,
+    device: DeviceMode = "cpu",
+) -> BatchSummary:
+    """Ejecuta L-DCS sin costuras sobre una imagen, carpeta u ortomosaico TIFF pesado."""
+    if out_format == "jpg" and bit_depth != 8:
+        raise ValueError(
+            "El formato 'jpg' solo soporta --bit-depth 8. Usa 'tif' o 'png' para 16 bits."
+        )
+    if out_of_core and out_format != "tif":
+        raise ValueError("El modo --out-of-core requiere --format tif para escribir por memmap.")
+    if tile_size <= 0:
+        raise ValueError(f"--tile-size debe ser positivo, se recibio {tile_size}.")
+
+    effective_device = resolve_device(device)
+    images = discover_images(input_path, recursive=recursive)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    summary = BatchSummary(total_files=len(images))
+
+    if not images:
+        _emit(f"No se encontraron imagenes soportadas en: {input_path}")
+        return summary
+
+    base_dir = input_path if input_path.is_dir() else input_path.parent
+    out_dtype = "uint16" if bit_depth == 16 else "uint8"
+    gh, gw = config.grid_size
+    tag = f"ldcs_{config.colorspace}_{gh}x{gw}"
+
+    for idx, img_path in enumerate(images, start=1):
+        rel_parent = img_path.parent.relative_to(base_dir)
+        target_dir = output_dir / rel_parent
+        stem = img_path.stem
+
+        img_out = target_dir / f"{stem}_{tag}.{out_format}"
+        json_out = target_dir / f"{stem}_{tag}.json"
+
+        if resume and img_out.is_file() and json_out.is_file():
+            summary.skipped_outputs += 1
+            _emit(f"[{idx}/{len(images)}] Saltado (--resume): {img_path.name}")
+            continue
+
+        try:
+            use_ooc = out_of_core and img_path.suffix.lower() in TIFF_EXTENSIONS
+            if use_ooc:
+                with tifffile.TiffFile(img_path) as tif:
+                    src_dtype = str(tif.pages[0].dtype)
+                _, tf, apply_ms = process_large_tiff_ldcs(
+                    img_path,
+                    img_out,
+                    config,
+                    bit_depth=bit_depth,
+                    device=effective_device,
+                    tile_size=tile_size,
+                )
+                raw_decode_meta = None
+            else:
+                loaded = read_image(img_path, raw_config=raw_config)
+                src_dtype = str(loaded.image.dtype)
+                tf = fit_local_stretch(loaded.image, config)
+                t0 = time.perf_counter()
+                enhanced = apply_local_stretch(
+                    loaded.image,
+                    tf,
+                    device=effective_device,
+                    tile_size=tile_size,
+                )
+                apply_ms = (time.perf_counter() - t0) * 1000.0
+                save_image(enhanced, img_out, bit_depth=bit_depth)
+                raw_decode_meta = loaded.raw_decode
+
+            manifest = build_local_manifest(
+                transform=tf,
+                image_dtype=src_dtype,
+                input_path=img_path,
+                apply_time_ms=apply_ms,
+                raw_decode=raw_decode_meta,
+                output_path=img_out,
+                output_dtype=out_dtype,
+                device=effective_device,
+                tile_size=tile_size,
+                out_of_core=use_ooc,
+                include_sha256=include_sha256,
+            )
+            save_manifest(manifest, json_out)
+            summary.processed_outputs += 1
+            _emit(
+                f"[{idx}/{len(images)}] OK: {img_path.name} "
+                f"(fit={tf.fit_time_ms:.1f} ms, apply={apply_ms:.1f} ms, "
+                f"ooc={'si' if use_ooc else 'no'})"
+            )
+
+        except Exception as exc:  # noqa: BLE001
+            assert summary.failed_files is not None
+            summary.failed_files.append({"file": str(img_path.name), "error": str(exc)})
+            _emit(f"[{idx}/{len(images)}] ERROR en {img_path.name}: {exc}", err=True)
+
+    if summary.failed_files:
+        error_log = output_dir / "batch_errors.json"
+        error_log.write_text(
+            json.dumps(summary.failed_files, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        _emit(f"Registro de errores guardado en: {error_log}", err=True)
+
+    _emit(
+        f"Resumen L-DCS: archivos={summary.total_files} | salidas={summary.processed_outputs} | "
+        f"saltados={summary.skipped_outputs} | errores={len(summary.failed_files or [])}"
+    )
+    return summary
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construye el parser de argumentos de la CLI havi-dcs."""
     parser = argparse.ArgumentParser(
@@ -306,6 +446,119 @@ def build_parser() -> argparse.ArgumentParser:
         default="cpu",
         help="Motor para apply_stretch: cpu (defecto), auto (usa CUDA si existe) o cuda.",
     )
+
+    local_p = subparsers.add_parser(
+        "local",
+        help="Aplica realce local sin costuras (L-DCS) por mosaicos y soporte out-of-core.",
+    )
+    local_p.add_argument("input", type=Path, help="Ruta a una imagen, TIFF pesado o carpeta.")
+    local_p.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("outputs/local"),
+        help="Carpeta de salida (por defecto: outputs/local).",
+    )
+    local_p.add_argument(
+        "--colorspace",
+        choices=["rgb", "ycbcr", "lab"],
+        default="ycbcr",
+        help="Espacio de color de trabajo (por defecto: ycbcr).",
+    )
+    local_p.add_argument(
+        "--stats-mode",
+        choices=["covariance", "correlation"],
+        default="covariance",
+        help="Estadistica local: covariance (defecto) o correlation.",
+    )
+    local_p.add_argument(
+        "--grid",
+        type=int,
+        nargs=2,
+        metavar=("GH", "GW"),
+        default=[8, 8],
+        help="Tamano de grilla local (filas columnas), por defecto: 8 8.",
+    )
+    local_p.add_argument(
+        "--window-scale",
+        type=float,
+        default=1.5,
+        help="Factor de solapamiento de ventanas (>= 1.0, por defecto: 1.5).",
+    )
+    local_p.add_argument(
+        "--target-std",
+        type=float,
+        default=None,
+        help="Desviacion objetivo (defecto automatico: 0.20 RGB, 0.18 YCbCr, 18.0 LAB).",
+    )
+    local_p.add_argument(
+        "--global-blend",
+        type=float,
+        default=0.15,
+        help="Regularizacion hacia covarianza global en [0, 1] (por defecto: 0.15).",
+    )
+    local_p.add_argument(
+        "--equalize-mean",
+        type=float,
+        default=0.5,
+        help="Nivel de compensacion de sombras hacia la media global [0, 1] (defecto: 0.5).",
+    )
+    local_p.add_argument(
+        "--max-gain",
+        type=float,
+        default=15.0,
+        help="Tope espectral de ganancia local (<= 0 desactiva el limite, defecto: 15.0).",
+    )
+    local_p.add_argument(
+        "--tile-size",
+        type=int,
+        default=1024,
+        help="Lado en pixeles de los mosaicos 2D de procesamiento (por defecto: 1024).",
+    )
+    local_p.add_argument(
+        "--out-of-core",
+        action="store_true",
+        help="Procesa TIFFs pesados via tifffile.memmap con RAM acotada (requiere --format tif).",
+    )
+    local_p.add_argument(
+        "--format",
+        choices=["png", "tif", "jpg"],
+        default="png",
+        help="Formato de salida (por defecto: png; usa tif con --out-of-core).",
+    )
+    local_p.add_argument(
+        "--bit-depth",
+        type=int,
+        choices=[8, 16],
+        default=8,
+        help="Profundidad de bits de salida: 8 o 16 (por defecto: 8).",
+    )
+    local_p.add_argument(
+        "--raw-linear",
+        action="store_true",
+        help="Revela archivos RAW con gamma lineal (1.0, 1.0) en 16 bits.",
+    )
+    local_p.add_argument(
+        "--no-sha256",
+        action="store_true",
+        help="Omite el calculo de SHA-256 en el manifiesto (util en ortomosaicos muy pesados).",
+    )
+    local_p.add_argument(
+        "--resume",
+        action="store_true",
+        help="Salta salidas ya generadas en disco.",
+    )
+    local_p.add_argument(
+        "--recursive",
+        action="store_true",
+        help="Busca imagenes en subcarpetas manteniendo la jerarquia.",
+    )
+    local_p.add_argument(
+        "--device",
+        choices=["cpu", "auto", "cuda"],
+        default="cpu",
+        help="Motor para apply_local_stretch: cpu (defecto), auto o cuda.",
+    )
     return parser
 
 
@@ -323,14 +576,49 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return 0
 
-    presets = resolve_presets(args.preset)
-    roi: ROI | None = tuple(args.roi) if args.roi is not None else None
     raw_cfg = (
         RawDecodeConfig(output_bps=16, gamma=(1.0, 1.0))
         if args.raw_linear
         else RawDecodeConfig(output_bps=16)
     )
     bit_depth: Literal[8, 16] = 16 if args.bit_depth == 16 else 8
+
+    if args.command == "local":
+        space: ColorSpace = args.colorspace
+        target_std = (
+            float(args.target_std)
+            if args.target_std is not None
+            else DEFAULT_LOCAL_TARGET_STD[space]
+        )
+        max_gain = float(args.max_gain) if args.max_gain > 0.0 else None
+        local_cfg = LocalStretchConfig(
+            colorspace=space,
+            stats_mode=args.stats_mode,
+            grid_size=(int(args.grid[0]), int(args.grid[1])),
+            window_scale=float(args.window_scale),
+            target_std=target_std,
+            global_blend=float(args.global_blend),
+            equalize_mean=float(args.equalize_mean),
+            max_gain=max_gain,
+        )
+        summary = run_local_batch(
+            args.input,
+            args.output,
+            config=local_cfg,
+            out_format=args.format,
+            bit_depth=bit_depth,
+            raw_config=raw_cfg,
+            tile_size=int(args.tile_size),
+            out_of_core=bool(args.out_of_core),
+            include_sha256=not args.no_sha256,
+            resume=args.resume,
+            recursive=args.recursive,
+            device=args.device,
+        )
+        return 1 if summary.failed_files else 0
+
+    presets = resolve_presets(args.preset)
+    roi: ROI | None = tuple(args.roi) if args.roi is not None else None
 
     summary = run_batch(
         args.input,

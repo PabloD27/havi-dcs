@@ -19,10 +19,15 @@ from havi_dcs.core import (
     ROI,
     ColorSpace,
     DeviceMode,
+    LocalStretchConfig,
+    LocalStretchTransform,
     StatsMode,
     StretchConfig,
     StretchTransform,
+    apply_local_stretch,
     apply_stretch,
+    build_local_manifest,
+    fit_local_stretch,
     fit_stretch,
     get_hardware_info,
     to_float32_rgb,
@@ -239,6 +244,101 @@ def _build_export_package(
     }
 
 
+def _format_local_cli_command(
+    filename: str,
+    cfg: LocalStretchConfig,
+    *,
+    tile_size: int,
+    out_format: Literal["png", "tif", "jpg"],
+    bit_depth: Literal[8, 16],
+    device: DeviceMode,
+) -> str:
+    gh, gw = cfg.grid_size
+    max_gain_val = 0.0 if cfg.max_gain is None else cfg.max_gain
+    return (
+        f'havi-dcs local "{Path(filename).name}" '
+        f"--colorspace {cfg.colorspace} --stats-mode {cfg.stats_mode} "
+        f"--grid {gh} {gw} --window-scale {cfg.window_scale:.2f} "
+        f"--target-std {cfg.target_std:.2f} --global-blend {cfg.global_blend:.2f} "
+        f"--equalize-mean {cfg.equalize_mean:.2f} --max-gain {max_gain_val:.1f} "
+        f"--tile-size {tile_size} --format {out_format} --bit-depth {bit_depth} "
+        f"--device {device}"
+    )
+
+
+def _build_local_export_package(
+    *,
+    enhanced_f32: np.ndarray,
+    transform: LocalStretchTransform,
+    loaded: LoadedImage,
+    original_filename: str,
+    file_sha256: str,
+    apply_time_ms: float,
+    out_format: Literal["png", "tif", "jpg"],
+    bit_depth: Literal[8, 16],
+    include_sha256: bool,
+    device: DeviceMode,
+    tile_size: int,
+) -> dict[str, Any]:
+    gh, gw = transform.config.grid_size
+    tag = f"ldcs_{transform.config.colorspace}_{gh}x{gw}"
+    stem = Path(original_filename).stem
+    img_name = f"{stem}_{tag}.{out_format}"
+    json_name = f"{stem}_{tag}.json"
+    zip_name = f"{stem}_{tag}_havi_dcs.zip"
+    out_dtype = "uint16" if bit_depth == 16 else "uint8"
+
+    img_bytes = _encode_image_bytes(enhanced_f32, out_format, bit_depth)
+    manifest = build_local_manifest(
+        transform=transform,
+        image_dtype=loaded.image.dtype,
+        input_path=None,
+        apply_time_ms=apply_time_ms,
+        raw_decode=loaded.raw_decode,
+        output_path=img_name,
+        output_dtype=out_dtype,
+        device=device,
+        tile_size=tile_size,
+        out_of_core=False,
+        include_sha256=False,
+    )
+    manifest["input"]["filename"] = Path(original_filename).name
+    manifest["input"]["sha256"] = file_sha256 if include_sha256 else None
+    json_text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
+    json_bytes = json_text.encode("utf-8")
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(img_name, img_bytes)
+        zf.writestr(json_name, json_bytes)
+
+    preview_f32, _ = _make_preview_rgb(enhanced_f32, max_dim=1100)
+    return {
+        "tag": tag,
+        "img_name": img_name,
+        "json_name": json_name,
+        "zip_name": zip_name,
+        "img_bytes": img_bytes,
+        "json_bytes": json_bytes,
+        "zip_bytes": zip_buf.getvalue(),
+        "manifest": manifest,
+        "preview_u8": _to_uint8_rgb(preview_f32),
+        "apply_ms": apply_time_ms,
+        "fit_ms": transform.fit_time_ms,
+        "transform": transform,
+        "tile_size": tile_size,
+        "device": device,
+        "cli_cmd": _format_local_cli_command(
+            original_filename,
+            transform.config,
+            tile_size=tile_size,
+            out_format=out_format,
+            bit_depth=bit_depth,
+            device=device,
+        ),
+    }
+
+
 def _preset_json_bytes(
     name: str,
     label: str,
@@ -328,6 +428,24 @@ def _render_traceability_panel(pkg: dict[str, Any], key_prefix: str) -> None:
         st.json(manifest, expanded=False)
 
 
+def _render_local_traceability_panel(pkg: dict[str, Any]) -> None:
+    manifest = pkg["manifest"]
+    tf: LocalStretchTransform = pkg["transform"]
+    gh, gw = tf.config.grid_size
+    with st.expander(
+        "Trazabilidad cientifica L-DCS (Grilla, Parametros y Manifiesto JSON v1.0-local)"
+    ):
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Fit local (ms)", f"{pkg['fit_ms']:.1f}")
+        m2.metric("Apply mosaico (ms)", f"{pkg['apply_ms']:.1f}")
+        m3.metric("Grilla", f"{gh} x {gw} ({gh * gw} tiles)")
+        m4.metric("Mosaico / Motor", f"{pkg['tile_size']} px / {pkg['device']}")
+
+        st.markdown("**Comando CLI reproducible**")
+        st.code(pkg["cli_cmd"], language="bash")
+        st.json(manifest, expanded=False)
+
+
 def _init_session_state(img_key: str, height: int, width: int) -> None:
     defaults: dict[str, Any] = {
         "cs_space": "ycbcr",
@@ -341,6 +459,17 @@ def _init_session_state(img_key: str, height: int, width: int) -> None:
         "roi_x": (round(width * 0.1), round(width * 0.9)),
         "grid_highres_pkg": None,
         "inspect_highres_pkg": None,
+        "local_space": "ycbcr",
+        "local_mode": "covariance",
+        "local_grid_h": 8,
+        "local_grid_w": 8,
+        "local_std": 0.18,
+        "local_window_scale": 1.5,
+        "local_global_blend": 0.15,
+        "local_equalize_mean": 0.5,
+        "local_max_gain": 15.0,
+        "local_tile_size": 1024,
+        "local_highres_pkg": None,
     }
     if st.session_state.get("active_img_key") != img_key:
         st.session_state["active_img_key"] = img_key
@@ -368,6 +497,16 @@ def _on_colorspace_change() -> None:
     else:
         st.session_state["cs_std"] = 0.20
     st.session_state["active_preset_name"] = f"{space}_custom"
+
+
+def _on_local_colorspace_change() -> None:
+    space: ColorSpace = st.session_state["local_space"]
+    if space == "lab":
+        st.session_state["local_std"] = 18.0
+    elif space == "ycbcr":
+        st.session_state["local_std"] = 0.18
+    else:
+        st.session_state["local_std"] = 0.20
 
 
 def _parse_uploaded_json(raw_bytes: bytes) -> tuple[str, StretchTransform | None, StretchConfig]:
@@ -404,7 +543,7 @@ def main() -> None:
     st.title("havi-dcs — Realce por Decorrelacion (UI v0.1)")
     st.caption(
         "Prototipo interactivo del Proyecto HAVI: grillas rapidas, seleccion visual de ROI, "
-        "soporte RAW/TIFF 16-bit y trazabilidad automatica en JSON v1.0."
+        "realce local sin costuras (L-DCS), soporte RAW/TIFF 16-bit y trazabilidad JSON."
     )
 
     with st.sidebar:
@@ -473,7 +612,7 @@ def main() -> None:
     if uploaded is None:
         st.info(
             "Sube una imagen arriba para comenzar. Luego podras explorar los 6 presets en la "
-            "**Grilla rapida** o dibujar una **ROI lado a lado**."
+            "**Grilla rapida**, dibujar una **ROI lado a lado** o aplicar **Realce Local (L-DCS)**."
         )
         return
 
@@ -496,8 +635,12 @@ def main() -> None:
         st.write(f"**Resolucion:** {width} x {height} ({mp:.2f} MP)")
         st.write(f"**Formato / dtype:** `{loaded.source_format}` / `{loaded.image.dtype}`")
 
-    tab_grid, tab_inspect = st.tabs(
-        ["1. Grilla rapida (Contact Sheet)", "2. Inspeccion lado a lado y ROI"]
+    tab_grid, tab_inspect, tab_local = st.tabs(
+        [
+            "1. Grilla rapida (Contact Sheet)",
+            "2. Inspeccion lado a lado y ROI",
+            "3. Realce Local (L-DCS)",
+        ]
     )
 
     # ------------------------------------------------------------------
@@ -635,6 +778,7 @@ def main() -> None:
         stats_mode: StatsMode = st.session_state["cs_mode"]
         solver: Literal["qr_svd", "svd"] = st.session_state["cs_solver"]
         target_std = float(st.session_state["cs_std"])
+        can_render_inspect = True
 
         if source_mode == "Presets y ajuste interactivo":
             st.markdown("**Presets rapidos**")
@@ -698,168 +842,411 @@ def main() -> None:
             )
             if json_file is None:
                 st.info("Carga un archivo `.json` para reaplicar su matriz exacta a esta foto.")
-                return
-            try:
-                desc, fixed_transform, custom_config = _parse_uploaded_json(json_file.getvalue())
-                st.success(f"Cargado correctamente: **{desc}**")
-                active_tag = f"reaplicado_{Path(json_file.name).stem}"
-            except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-                st.error(f"Archivo JSON invalido: {exc}")
-                return
-
-        # Vista previa lado a lado con selector visual de ROI en la columna izquierda
-        preview_f32, scale = _make_preview_rgb(loaded.image, max_dim=preview_dim)
-        orig_u8 = _to_uint8_rgb(preview_f32)
-        prev_roi: ROI | None = None
-        active_roi: ROI | None = None
-
-        col_l, col_r = st.columns(2)
-        with col_l:
-            if source_mode == "Presets y ajuste interactivo" and roi_enabled:
-                if st_cropper is not None:
-                    st.caption(
-                        "Original — arrastra el recuadro amarillo o sus bordes para definir la ROI"
-                    )
-                    box = st_cropper(
-                        Image.fromarray(orig_u8),
-                        realtime_update=True,
-                        box_color="#FFDC28",
-                        aspect_ratio=None,
-                        return_type="box",
-                        key=f"roi_cropper_{img_key}_{preview_dim}",
-                    )
-                    prev_roi, active_roi = _box_to_rois(
-                        box,
-                        preview_f32.shape[:2],
-                        (height, width),
-                    )
-                    if active_roi is None:
-                        st.warning("Ajusta el recuadro a al menos 4x4 pixeles.")
-                    else:
-                        st.session_state["roi_box_full"] = active_roi
-                else:
-                    st.info(
-                        "Instala `streamlit-cropper` para seleccionar la ROI con el mouse "
-                        "(usando sliders como respaldo)."
-                    )
-                    ry0, ry1 = st.slider("ROI Vertical (y0, y1)", 0, height, key="roi_y")
-                    rx0, rx1 = st.slider("ROI Horizontal (x0, x1)", 0, width, key="roi_x")
-                    if ry1 - ry0 < 4 or rx1 - rx0 < 4:
-                        st.warning("La ROI debe tener al menos 4 pixeles de alto y ancho.")
-                    else:
-                        active_roi = (ry0, ry1, rx0, rx1)
-                        st.session_state["roi_box_full"] = active_roi
-                        prev_roi = _scale_roi_to_preview(active_roi, scale, preview_f32.shape[:2])
-                    orig_display = (
-                        _draw_roi_box(orig_u8, prev_roi) if prev_roi is not None else orig_u8
-                    )
-                    st.image(orig_display, caption="Original (con ROI)", use_container_width=True)
+                can_render_inspect = False
             else:
-                orig_display = orig_u8
-                has_cfg_roi = (
-                    fixed_transform is None
-                    and custom_config is not None
-                    and custom_config.roi is not None
-                )
-                if has_cfg_roi and custom_config is not None and custom_config.roi is not None:
-                    prev_roi = _scale_roi_to_preview(
-                        custom_config.roi,
-                        scale,
-                        preview_f32.shape[:2],
+                try:
+                    desc, fixed_transform, custom_config = _parse_uploaded_json(
+                        json_file.getvalue()
                     )
-                    orig_display = _draw_roi_box(orig_u8, prev_roi)
-                st.image(orig_display, caption="Original", use_container_width=True)
+                    st.success(f"Cargado correctamente: **{desc}**")
+                    active_tag = f"reaplicado_{Path(json_file.name).stem}"
+                except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+                    st.error(f"Archivo JSON invalido: {exc}")
+                    can_render_inspect = False
 
-        if source_mode == "Presets y ajuste interactivo":
-            custom_config = StretchConfig(
-                colorspace=space,
-                stats_mode=stats_mode,
-                solver=solver,
-                target_std=float(target_std),
-                roi=active_roi,
+        if can_render_inspect:
+            preview_f32, scale = _make_preview_rgb(loaded.image, max_dim=preview_dim)
+            orig_u8 = _to_uint8_rgb(preview_f32)
+            prev_roi: ROI | None = None
+            active_roi: ROI | None = None
+
+            col_l, col_r = st.columns(2)
+            with col_l:
+                if source_mode == "Presets y ajuste interactivo" and roi_enabled:
+                    if st_cropper is not None:
+                        st.caption(
+                            "Original — arrastra el recuadro amarillo o sus bordes para definir ROI"
+                        )
+                        box = st_cropper(
+                            Image.fromarray(orig_u8),
+                            realtime_update=True,
+                            box_color="#FFDC28",
+                            aspect_ratio=None,
+                            return_type="box",
+                            key=f"roi_cropper_{img_key}_{preview_dim}",
+                        )
+                        prev_roi, active_roi = _box_to_rois(
+                            box,
+                            preview_f32.shape[:2],
+                            (height, width),
+                        )
+                        if active_roi is None:
+                            st.warning("Ajusta el recuadro a al menos 4x4 pixeles.")
+                        else:
+                            st.session_state["roi_box_full"] = active_roi
+                    else:
+                        st.info(
+                            "Instala `streamlit-cropper` para seleccionar la ROI con el mouse "
+                            "(usando sliders como respaldo)."
+                        )
+                        ry0, ry1 = st.slider("ROI Vertical (y0, y1)", 0, height, key="roi_y")
+                        rx0, rx1 = st.slider("ROI Horizontal (x0, x1)", 0, width, key="roi_x")
+                        if ry1 - ry0 < 4 or rx1 - rx0 < 4:
+                            st.warning("La ROI debe tener al menos 4 pixeles de alto y ancho.")
+                        else:
+                            active_roi = (ry0, ry1, rx0, rx1)
+                            st.session_state["roi_box_full"] = active_roi
+                            prev_roi = _scale_roi_to_preview(
+                                active_roi,
+                                scale,
+                                preview_f32.shape[:2],
+                            )
+                        orig_display = (
+                            _draw_roi_box(orig_u8, prev_roi) if prev_roi is not None else orig_u8
+                        )
+                        st.image(orig_display, caption="Original (con ROI)", use_container_width=True)
+                else:
+                    orig_display = orig_u8
+                    has_cfg_roi = (
+                        fixed_transform is None
+                        and custom_config is not None
+                        and custom_config.roi is not None
+                    )
+                    if has_cfg_roi and custom_config is not None and custom_config.roi is not None:
+                        prev_roi = _scale_roi_to_preview(
+                            custom_config.roi,
+                            scale,
+                            preview_f32.shape[:2],
+                        )
+                        orig_display = _draw_roi_box(orig_u8, prev_roi)
+                    st.image(orig_display, caption="Original", use_container_width=True)
+
+            if source_mode == "Presets y ajuste interactivo":
+                custom_config = StretchConfig(
+                    colorspace=space,
+                    stats_mode=stats_mode,
+                    solver=solver,
+                    target_std=float(target_std),
+                    roi=active_roi,
+                    sample_fraction=1.0,
+                    max_samples=100_000,
+                )
+                active_tag = f"{space}_{stats_mode}" + ("_roi" if active_roi is not None else "")
+
+            if fixed_transform is not None:
+                t0 = time.perf_counter()
+                prev_out = apply_stretch(preview_f32, fixed_transform)
+                prev_ms = (time.perf_counter() - t0) * 1000.0
+                prev_tf = fixed_transform
+            else:
+                assert custom_config is not None
+                prev_cfg = StretchConfig(
+                    colorspace=custom_config.colorspace,
+                    stats_mode=custom_config.stats_mode,
+                    solver=custom_config.solver,
+                    target_std=custom_config.target_std,
+                    target_mean=custom_config.target_mean,
+                    roi=prev_roi,
+                    sample_fraction=custom_config.sample_fraction,
+                    max_samples=custom_config.max_samples,
+                    seed=custom_config.seed,
+                    rank_tol=custom_config.rank_tol,
+                )
+                t0 = time.perf_counter()
+                prev_tf = fit_stretch(preview_f32, prev_cfg)
+                prev_out = apply_stretch(preview_f32, prev_tf)
+                prev_ms = (time.perf_counter() - t0) * 1000.0
+
+            with col_r:
+                st.image(
+                    _to_uint8_rgb(prev_out),
+                    caption=f"Vista previa realzada ({prev_ms:.1f} ms | {prev_tf.config.colorspace})",
+                    use_container_width=True,
+                )
+
+            if roi_enabled and active_roi is not None:
+                ry0, ry1, rx0, rx1 = active_roi
+                st.caption(
+                    f"ROI activa (original): {rx1 - rx0} x {ry1 - ry0} px | "
+                    f"Coordenadas CLI reproducibles: `--roi {ry0} {ry1} {rx0} {rx1}`"
+                )
+
+            if st.button(
+                f"Aplicar a alta resolucion ({width}x{height}) y preparar descarga",
+                type="primary",
+                use_container_width=True,
+            ):
+                with st.spinner(f"Procesando imagen completa ({mp:.2f} MP)..."):
+                    if fixed_transform is not None:
+                        tf_full = fixed_transform
+                        t0 = time.perf_counter()
+                        out_full = apply_stretch(loaded.image, tf_full, device=selected_device)
+                        apply_ms = (time.perf_counter() - t0) * 1000.0
+                    else:
+                        assert custom_config is not None
+                        tf_full = fit_stretch(loaded.image, custom_config)
+                        t0 = time.perf_counter()
+                        out_full = apply_stretch(loaded.image, tf_full, device=selected_device)
+                        apply_ms = (time.perf_counter() - t0) * 1000.0
+
+                    st.session_state["inspect_highres_pkg"] = _build_export_package(
+                        enhanced_f32=out_full,
+                        transform=tf_full,
+                        loaded=loaded,
+                        original_filename=uploaded.name,
+                        file_sha256=file_sha256,
+                        tag=active_tag,
+                        apply_time_ms=apply_ms,
+                        out_format=out_format,
+                        bit_depth=bit_depth,
+                        include_sha256=include_sha256,
+                    )
+
+            if st.session_state["inspect_highres_pkg"] is not None:
+                pkg = st.session_state["inspect_highres_pkg"]
+                st.divider()
+                st.success(
+                    f"Imagen en alta resolucion lista (`{pkg['img_name']}` | "
+                    f"fit={pkg['fit_ms']:.1f} ms, apply={pkg['apply_ms']:.1f} ms)"
+                )
+                _render_download_bar(pkg, key_prefix="inspect_hi")
+                _render_traceability_panel(pkg, key_prefix="inspect_hi")
+
+    # ------------------------------------------------------------------
+    # TAB 3: REALCE LOCAL SIN COSTURAS (L-DCS) PARA SOMBRAS E ILUMINACION IRREGULAR
+    # ------------------------------------------------------------------
+    with tab_local:
+        st.caption(
+            "Realce local por ventanas solapadas con interpolacion bilineal de campos afines "
+            "(estilo CLAHE en 3D sin bordes de bloque). Recomendado para paneles con sombras "
+            "parciales, iluminacion irregular u ortomosaicos extensos."
+        )
+
+        lc1, lc2, lc3, lc4, lc5 = st.columns([1, 1, 0.9, 0.9, 1.4])
+        with lc1:
+            l_space: ColorSpace = st.selectbox(
+                "Espacio de color",
+                options=["ycbcr", "lab", "rgb"],
+                key="local_space",
+                on_change=_on_local_colorspace_change,
+            )
+        with lc2:
+            l_mode: StatsMode = st.selectbox(
+                "Estadistica local",
+                options=["covariance", "correlation"],
+                key="local_mode",
+            )
+        with lc3:
+            l_gh = int(
+                st.number_input(
+                    "Filas grilla",
+                    min_value=2,
+                    max_value=16,
+                    step=1,
+                    key="local_grid_h",
+                )
+            )
+        with lc4:
+            l_gw = int(
+                st.number_input(
+                    "Cols grilla",
+                    min_value=2,
+                    max_value=16,
+                    step=1,
+                    key="local_grid_w",
+                )
+            )
+        with lc5:
+            if l_space == "lab":
+                l_min, l_max, l_step = 5.0, 35.0, 1.0
+            else:
+                l_min, l_max, l_step = 0.05, 0.35, 0.01
+            st.session_state["local_std"] = min(
+                l_max,
+                max(l_min, float(st.session_state["local_std"])),
+            )
+            l_std = float(
+                st.slider(
+                    "Intensidad local (target_std)",
+                    min_value=l_min,
+                    max_value=l_max,
+                    step=l_step,
+                    key="local_std",
+                )
+            )
+
+        with st.expander("Ajustes de solapamiento, sombras y mosaicos", expanded=False):
+            ac1, ac2, ac3, ac4, ac5 = st.columns(5)
+            with ac1:
+                l_win_scale = float(
+                    st.slider(
+                        "Solapamiento (window_scale)",
+                        min_value=1.0,
+                        max_value=2.5,
+                        step=0.1,
+                        key="local_window_scale",
+                        help="1.5 agrega 50% de contexto vecino a cada celda.",
+                    )
+                )
+            with ac2:
+                l_blend = float(
+                    st.slider(
+                        "Mezcla global (global_blend)",
+                        min_value=0.0,
+                        max_value=1.0,
+                        step=0.05,
+                        key="local_global_blend",
+                        help="Regulariza la covarianza local hacia la global.",
+                    )
+                )
+            with ac3:
+                l_eq_mean = float(
+                    st.slider(
+                        "Compensar sombras (equalize_mean)",
+                        min_value=0.0,
+                        max_value=1.0,
+                        step=0.05,
+                        key="local_equalize_mean",
+                        help="Acerca la luminosidad de zonas oscuras a la media global.",
+                    )
+                )
+            with ac4:
+                l_max_gain_raw = float(
+                    st.slider(
+                        "Tope ganancia (max_gain)",
+                        min_value=0.0,
+                        max_value=30.0,
+                        step=1.0,
+                        key="local_max_gain",
+                        help="Evita amplificar ruido en zonas planas; 0 desactiva el limite.",
+                    )
+                )
+            with ac5:
+                l_tile_size = int(
+                    st.selectbox(
+                        "Mosaico 2D (px)",
+                        options=[512, 1024, 2048],
+                        key="local_tile_size",
+                        help="Controla la RAM auxiliar durante el render completo.",
+                    )
+                )
+
+        local_cfg = LocalStretchConfig(
+            colorspace=l_space,
+            stats_mode=l_mode,
+            grid_size=(l_gh, l_gw),
+            window_scale=l_win_scale,
+            target_std=l_std,
+            global_blend=l_blend,
+            equalize_mean=l_eq_mean,
+            max_gain=l_max_gain_raw if l_max_gain_raw > 0.0 else None,
+        )
+
+        compare_ref = st.radio(
+            "Comparar L-DCS contra",
+            options=["Original", "DCS Global (mismo espacio y target_std)"],
+            horizontal=True,
+            key="local_compare_ref",
+        )
+
+        l_preview_f32, _ = _make_preview_rgb(loaded.image, max_dim=preview_dim)
+        if compare_ref == "Original":
+            ref_u8 = _to_uint8_rgb(l_preview_f32)
+            ref_caption = f"Original ({width}x{height})"
+        else:
+            ref_cfg = StretchConfig(
+                colorspace=l_space,
+                stats_mode=l_mode,
+                solver="qr_svd",
+                target_std=l_std,
                 sample_fraction=1.0,
                 max_samples=100_000,
             )
-            active_tag = f"{space}_{stats_mode}" + ("_roi" if active_roi is not None else "")
+            t0_ref = time.perf_counter()
+            tf_ref = fit_stretch(l_preview_f32, ref_cfg)
+            ref_out = apply_stretch(l_preview_f32, tf_ref)
+            ref_ms = (time.perf_counter() - t0_ref) * 1000.0
+            ref_u8 = _to_uint8_rgb(ref_out)
+            ref_caption = f"DCS Global ({l_space}/{l_mode} | {ref_ms:.1f} ms)"
 
-        if fixed_transform is not None:
-            t0 = time.perf_counter()
-            prev_out = apply_stretch(preview_f32, fixed_transform)
-            prev_ms = (time.perf_counter() - t0) * 1000.0
-            prev_tf = fixed_transform
-        else:
-            assert custom_config is not None
-            prev_cfg = StretchConfig(
-                colorspace=custom_config.colorspace,
-                stats_mode=custom_config.stats_mode,
-                solver=custom_config.solver,
-                target_std=custom_config.target_std,
-                target_mean=custom_config.target_mean,
-                roi=prev_roi,
-                sample_fraction=custom_config.sample_fraction,
-                max_samples=custom_config.max_samples,
-                seed=custom_config.seed,
-                rank_tol=custom_config.rank_tol,
-            )
-            t0 = time.perf_counter()
-            prev_tf = fit_stretch(preview_f32, prev_cfg)
-            prev_out = apply_stretch(preview_f32, prev_tf)
-            prev_ms = (time.perf_counter() - t0) * 1000.0
+        t0_loc = time.perf_counter()
+        prev_local_tf = fit_local_stretch(l_preview_f32, local_cfg)
+        prev_local_out = apply_local_stretch(
+            l_preview_f32,
+            prev_local_tf,
+            device="cpu",
+            tile_size=min(l_tile_size, 512),
+        )
+        prev_local_ms = (time.perf_counter() - t0_loc) * 1000.0
 
-        with col_r:
+        lcol_l, lcol_r = st.columns(2)
+        with lcol_l:
+            st.image(ref_u8, caption=ref_caption, use_container_width=True)
+        with lcol_r:
             st.image(
-                _to_uint8_rgb(prev_out),
-                caption=f"Vista previa realzada ({prev_ms:.1f} ms | {prev_tf.config.colorspace})",
+                _to_uint8_rgb(prev_local_out),
+                caption=(
+                    f"L-DCS {l_gh}x{l_gw} sin costuras "
+                    f"({prev_local_ms:.1f} ms | fit={prev_local_tf.fit_time_ms:.1f} ms)"
+                ),
                 use_container_width=True,
             )
 
-        if roi_enabled and active_roi is not None:
-            ry0, ry1, rx0, rx1 = active_roi
-            st.caption(
-                f"ROI activa (original): {rx1 - rx0} x {ry1 - ry0} px | "
-                f"Coordenadas CLI reproducibles: `--roi {ry0} {ry1} {rx0} {rx1}`"
-            )
+        cli_preview_cmd = _format_local_cli_command(
+            uploaded.name,
+            local_cfg,
+            tile_size=l_tile_size,
+            out_format=out_format,
+            bit_depth=bit_depth,
+            device=selected_device,
+        )
+        st.caption(
+            f"CLI equivalente: `{cli_preview_cmd}` "
+            "(para ortomosaicos TIFF muy pesados agrega `--format tif --out-of-core`)."
+        )
 
         if st.button(
-            f"Aplicar a alta resolucion ({width}x{height}) y preparar descarga",
+            f"Aplicar L-DCS {l_gh}x{l_gw} a alta resolucion ({width}x{height}) y preparar descarga",
             type="primary",
             use_container_width=True,
+            key="btn_local_hi",
         ):
-            with st.spinner(f"Procesando imagen completa ({mp:.2f} MP)..."):
-                if fixed_transform is not None:
-                    tf_full = fixed_transform
-                    t0 = time.perf_counter()
-                    out_full = apply_stretch(loaded.image, tf_full, device=selected_device)
-                    apply_ms = (time.perf_counter() - t0) * 1000.0
-                else:
-                    assert custom_config is not None
-                    tf_full = fit_stretch(loaded.image, custom_config)
-                    t0 = time.perf_counter()
-                    out_full = apply_stretch(loaded.image, tf_full, device=selected_device)
-                    apply_ms = (time.perf_counter() - t0) * 1000.0
+            with st.spinner(
+                f"Procesando L-DCS {l_gh}x{l_gw} en {mp:.2f} MP (motor: {selected_device})..."
+            ):
+                tf_local_full = fit_local_stretch(loaded.image, local_cfg)
+                t0 = time.perf_counter()
+                out_local_full = apply_local_stretch(
+                    loaded.image,
+                    tf_local_full,
+                    device=selected_device,
+                    tile_size=l_tile_size,
+                )
+                apply_local_ms = (time.perf_counter() - t0) * 1000.0
 
-                st.session_state["inspect_highres_pkg"] = _build_export_package(
-                    enhanced_f32=out_full,
-                    transform=tf_full,
+                st.session_state["local_highres_pkg"] = _build_local_export_package(
+                    enhanced_f32=out_local_full,
+                    transform=tf_local_full,
                     loaded=loaded,
                     original_filename=uploaded.name,
                     file_sha256=file_sha256,
-                    tag=active_tag,
-                    apply_time_ms=apply_ms,
+                    apply_time_ms=apply_local_ms,
                     out_format=out_format,
                     bit_depth=bit_depth,
                     include_sha256=include_sha256,
+                    device=selected_device,
+                    tile_size=l_tile_size,
                 )
 
-        if st.session_state["inspect_highres_pkg"] is not None:
-            pkg = st.session_state["inspect_highres_pkg"]
+        if st.session_state["local_highres_pkg"] is not None:
+            lpkg = st.session_state["local_highres_pkg"]
             st.divider()
             st.success(
-                f"Imagen en alta resolucion lista (`{pkg['img_name']}` | "
-                f"fit={pkg['fit_ms']:.1f} ms, apply={pkg['apply_ms']:.1f} ms)"
+                f"L-DCS en alta resolucion listo (`{lpkg['img_name']}` | "
+                f"fit={lpkg['fit_ms']:.1f} ms, apply={lpkg['apply_ms']:.1f} ms)"
             )
-            _render_download_bar(pkg, key_prefix="inspect_hi")
-            _render_traceability_panel(pkg, key_prefix="inspect_hi")
+            _render_download_bar(lpkg, key_prefix="local_hi")
+            _render_local_traceability_panel(lpkg)
 
 
 if __name__ == "__main__":
